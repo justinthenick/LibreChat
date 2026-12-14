@@ -1,0 +1,180 @@
+name: One-time LibreChat full-app review check
+
+on:
+  push:
+    branches: [dev/verify-full-app-review-236-20261214]
+    paths: [.github/workflows/verify-full-app-review-236-once.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  isolated-http:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Build the pinned application
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "BUILD_INPUT=4b4577d10daf4dbceea91d8cc6a3af36b0159d2e"
+          test "$(git rev-parse HEAD^)" = "4b4577d10daf4dbceea91d8cc6a3af36b0159d2e"
+          src="$(mktemp -d)"
+          git archive "4b4577d10daf4dbceea91d8cc6a3af36b0159d2e" | tar -x -C "$src"
+          test ! -e "$src/.env"
+          test ! -e "$src/librechat.yaml"
+          docker build --tag lc236-app-once --build-arg BUILD_COMMIT=4b4577d10daf4dbceea91d8cc6a3af36b0159d2e "$src"
+          docker pull mongo:8.0.20
+          docker image inspect --format 'APP_IMAGE={{.Id}}' lc236-app-once
+          docker image inspect --format 'MONGO_IMAGE={{.Id}}' mongo:8.0.20
+      - name: Verify isolated synthetic review and retained result
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          mongo=lc236-mongo-once
+          app=lc236-app-once
+          script="$(mktemp)"
+          cat >"$script" <<'NODE_RUNNER'
+          const assert = require('node:assert/strict');
+          const { randomBytes, randomUUID, createHash } = require('node:crypto');
+          const { readFileSync, readdirSync, writeFileSync, existsSync } = require('node:fs');
+          const { spawn } = require('node:child_process');
+          const { createServer } = require('node:http');
+          
+          const origin = 'http://127.0.0.1:3080';
+          const model = 'offline-review-fixture';
+          const hex = n => randomBytes(n).toString('hex');
+          const hash = text => createHash('sha1').update(text).digest('hex');
+          const expected = { repository: 'fixture', base: hash('synthetic fixture base'), head: hash('synthetic fixture head') };
+          const finding = { severity: 'minor', path: 'example.py', line: 1, title: 'Fixture finding', evidence: 'value = 2', recommendation: 'Fixture only: verify the changed value.' };
+          const result = { ...expected, model, provider: 'chatgpt_subscription', status: 'human_review_required', findings: [finding] };
+          const runId = randomUUID();
+          const serviceToken = hex(32);
+          let owner, admitted = 0, retrieved = 0, stored, app, appExit, stage = 'network';
+          
+          const reply = (res, code, body) => {
+            res.writeHead(code, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(body));
+          };
+          const svc = createServer(async (req, res) => {
+            try {
+              if (req.method !== 'POST' || req.headers.authorization !== 'Bearer ' + serviceToken || !owner)
+                return reply(res, 403, {code:'forbidden'});
+              let raw = '';
+              for await (const part of req) { raw += part; if (Buffer.byteLength(raw) > 4096) throw Error('request bound'); }
+              const data = JSON.parse(raw);
+              assert.deepEqual(data.principal, {userId:owner});
+              assert.deepEqual(data.request, expected);
+              if (req.url === '/review') {
+                assert.equal(req.headers['x-review-id'], runId);
+                assert.equal(admitted, 0);
+                ++admitted;
+                stored = { id:runId, state:'completed', request:expected, result, expiresAt:Date.now()+600000 };
+                return reply(res, 200, result);
+              }
+              if (req.url === '/review/status') {
+                assert.equal(data.id, runId);
+                assert.ok(stored);
+                ++retrieved;
+                return reply(res, 200, stored);
+              }
+              return reply(res, 400, {code:'invalid_request'});
+            } catch { return reply(res, 400, {code:'invalid_request'}); }
+          });
+          function advance(next) { stage = next; console.log('STAGE=' + stage); }
+          async function json(path, data, token) {
+            const headers = {'Content-Type':'application/json'};
+            if (token) headers.Authorization = 'Bearer ' + token;
+            const res = await fetch(origin + path, {method:data === undefined ? 'GET' : 'POST', headers,
+              body:data === undefined ? undefined : JSON.stringify(data), redirect:'error', signal:AbortSignal.timeout(12000)});
+            if (res.status !== 200) { console.log('HTTP_STATUS=' + res.status); throw Error('Unexpected HTTP status'); }
+            return res.json();
+          }
+          (async () => {
+            assert.deepEqual(readdirSync('/sys/class/net'), ['lo']);
+            assert.equal(readFileSync('/proc/net/route','utf8').trim().split('\n').length, 1);
+            console.log('LOOPBACK_ONLY_NO_IPV4_ROUTES=1');
+            advance('build-preflight');
+            assert.ok(existsSync('/app/client/dist/index.html'));
+            assert.equal(readFileSync('/app/.env','utf8').trim(), '');
+            const config = '/tmp/lc-review-fixture.yaml';
+            writeFileSync(config, 'version: 1.3.14\ncache: false\n', {mode:0o600,flag:'wx'});
+            await new Promise((resolve,reject) => { svc.once('error', reject); svc.listen(0,'127.0.0.1',resolve); });
+            const env = {
+              PATH:'/usr/local/bin:/usr/bin:/bin', HOME:'/tmp', NODE_ENV:'development',
+              HOST:'127.0.0.1', PORT:'3080', DOMAIN_CLIENT:origin, DOMAIN_SERVER:origin,
+              CONFIG_PATH:config, MONGO_URI:'mongodb://127.0.0.1:27017/lc_acceptance',
+              CREDS_KEY:hex(32), CREDS_IV:hex(16), JWT_SECRET:hex(32), JWT_REFRESH_SECRET:hex(32),
+              SEARCH:'false', USE_REDIS:'false', USE_REDIS_STREAMS:'false',
+              ALLOW_REGISTRATION:'true', ALLOW_EMAIL_LOGIN:'true', EMAIL_HOST:'',
+              CODING_REVIEW_DEVELOPMENT:'true', CODING_REVIEW_MODEL:model,
+              CODING_REVIEW_URL:'http://127.0.0.1:'+svc.address().port+'/review',
+              CODING_REVIEW_TOKEN:serviceToken, CODING_REVIEW_REPOSITORIES:'[{"id":"fixture"}]'
+            };
+            advance('readiness');
+            app = spawn(process.execPath,['api/server/index.js'],{cwd:'/app',env,stdio:['ignore','pipe','pipe']});
+            app.on('exit',(code,signal)=>{appExit={code,signal};});
+            app.on('error',()=>{appExit={code:'spawn_error'};});
+            let diagnostic = '';
+            for (const stream of [app.stdout,app.stderr]) stream.on('data', b => {diagnostic=(diagnostic+b.toString()).slice(-48000);});
+            let ready = false;
+            const deadline = Date.now()+90000;
+            while (Date.now()<deadline && !appExit) {
+              try { const r=await fetch(origin+'/readyz',{signal:AbortSignal.timeout(1500)}); if(r.status===200){ready=true;break;} } catch {}
+              await new Promise(r=>setTimeout(r,400));
+            }
+            if (!ready) {
+              console.log('APP_EXIT='+JSON.stringify(appExit??null));
+              for (const match of new Set(diagnostic.match(/\b(?:MODULE_NOT_FOUND|ECONNREFUSED|EACCES|ENOENT|MongoServerSelectionError|MongoServerError|EADDRINUSE)\b/g)??[])) console.log('APP_DIAGNOSTIC='+match);
+              throw Error('Not ready');
+            }
+            advance('register');
+            const email='synthetic-review@example.com', password='Aa9!'+hex(9);
+            await json('/api/auth/register',{name:'Synthetic reviewer',username:'synthetic-reviewer',email,password,confirm_password:password});
+            advance('login');
+            const session = await json('/api/auth/login',{email,password});
+            assert.equal(session.user?.email,email);
+            assert.equal(session.user?.role,'ADMIN');
+            assert.match(session.user?.id,/^[a-f0-9]{24}$/);
+            assert.ok(session.token);
+            owner=session.user.id;
+            advance('discovery');
+            assert.deepEqual(await json('/api/reviews/config',undefined,session.token),{enabled:true,repositories:['fixture']});
+            advance('start');
+            assert.deepEqual(await json('/api/reviews',{id:runId,request:expected},session.token),result);
+            advance('retained-result');
+            const status=await json('/api/reviews/status',{id:runId,request:expected},session.token);
+            assert.equal(status.id,runId);
+            assert.equal(status.state,'completed');
+            assert.deepEqual(status.request,expected);
+            assert.deepEqual(status.result,result);
+            assert.equal(admitted,1);
+            assert.equal(retrieved,1);
+            console.log('ACCEPTANCE_PASS=full-app-synthetic-http');
+            console.log('MODEL_CALLS=0 SERVICE_ADMISSIONS=1 RETRIEVALS=1');
+          })().catch(e=>{console.log('STOP_PRESERVE_STAGE='+stage+' ERROR_CLASS='+e.name);process.exitCode=1;})
+          .finally(()=>{if(app && !appExit) app.kill('SIGTERM');svc.close();setTimeout(()=>process.exit(process.exitCode??0),400).unref();});
+          NODE_RUNNER
+          docker create --name "$mongo" --network none \
+            --tmpfs /data/db --tmpfs /data/configdb \
+            mongo:8.0.20 mongod --bind_ip 127.0.0.1 --port 27017 --noauth >/dev/null
+          test "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$mongo")" = none
+          test "$(docker inspect -f '{{len .HostConfig.PortBindings}} {{len .HostConfig.Binds}}' "$mongo")" = '0 0'
+          docker start "$mongo" >/dev/null
+          mongo_id="$(docker inspect -f '{{.Id}}' "$mongo")"
+          docker create --name "$app" --network "container:$mongo_id" --entrypoint /bin/sh \
+            lc236-app-once -c 'exec sleep 310' >/dev/null
+          test "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$app")" = "container:$mongo_id"
+          test "$(docker inspect -f '{{len .HostConfig.PortBindings}} {{len .HostConfig.Binds}}' "$app")" = '0 0'
+          chmod 0644 "$script"
+          docker cp "$script" "$app":/tmp/lc-review-once.cjs
+          docker start "$app" >/dev/null
+          echo 'RUNTIME_NETWORK=none/shared-loopback PORTS_PUBLISHED=0 HOST_BINDS=0'
+          timeout 240s docker exec "$app" node /tmp/lc-review-once.cjs
+          docker rm -f -v "$app" "$mongo" >/dev/null
